@@ -2,10 +2,12 @@
 import { existsSync } from 'fs';
 import path from 'path';
 import archiver from 'archiver';
+import sharp from 'sharp';
 import { Document, Packer, Paragraph, ImageRun, TextRun, HeadingLevel } from 'docx';
 import { storage } from './storage';
 import { prisma } from './db';
 import type { Artifact } from '@prisma/client';
+import type { Browser } from 'puppeteer-core';
 
 const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
@@ -31,7 +33,7 @@ const LAUNCH_ARGS = [
 ];
 const PROTOCOL_TIMEOUT = 120000;
 
-async function launchBrowser() {
+export async function launchBrowser(): Promise<Browser> {
   const puppeteer = await import('puppeteer-core');
   const chromePath = findChrome();
   if (!chromePath) throw new Error('CHROME_NOT_FOUND：請安裝 Chrome 或設定 CHROME_PATH');
@@ -43,30 +45,38 @@ async function launchBrowser() {
   });
 }
 
-export async function htmlToPdf(html: string, opts?: { landscape?: boolean; format?: 'A4' | 'A6' }): Promise<Buffer> {
-  const browser = await launchBrowser();
+// 自包含（data-URI）頁面用 'load' 即可，且確定性快；'networkidle0' 對無網絡請求的頁面會枯等易逾時。
+const SETCONTENT_TIMEOUT = 45000;
+
+// 可傳入共用 browser（批量匯出時重用一個實例，避免逐個學生重啟 Chrome）
+export async function htmlToPdf(html: string, opts?: { landscape?: boolean; format?: 'A4' | 'A6'; browser?: Browser }): Promise<Buffer> {
+  const browser = opts?.browser ?? (await launchBrowser());
+  const ownBrowser = !opts?.browser;
+  const page = await browser.newPage();
   try {
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'networkidle0', timeout: 60000 });
+    await page.setContent(html, { waitUntil: 'load', timeout: SETCONTENT_TIMEOUT });
     const pdf = await page.pdf({
       format: opts?.format ?? 'A4', landscape: opts?.landscape ?? false,
       printBackground: true, margin: { top: 0, bottom: 0, left: 0, right: 0 },
     });
     return Buffer.from(pdf);
   } finally {
-    await browser.close();
+    await page.close().catch(() => {});
+    if (ownBrowser) await browser.close().catch(() => {});
   }
 }
 
-export async function htmlToPng(html: string, width: number, height: number): Promise<Buffer> {
-  const browser = await launchBrowser();
+export async function htmlToPng(html: string, width: number, height: number, browser?: Browser): Promise<Buffer> {
+  const b = browser ?? (await launchBrowser());
+  const ownBrowser = !browser;
+  const page = await b.newPage();
   try {
-    const page = await browser.newPage();
     await page.setViewport({ width, height, deviceScaleFactor: 2 });
-    await page.setContent(html, { waitUntil: 'networkidle0', timeout: 60000 });
+    await page.setContent(html, { waitUntil: 'load', timeout: SETCONTENT_TIMEOUT });
     return Buffer.from(await page.screenshot({ type: 'png' })) as Buffer;
   } finally {
-    await browser.close();
+    await page.close().catch(() => {});
+    if (ownBrowser) await b.close().catch(() => {});
   }
 }
 
@@ -74,6 +84,17 @@ export async function imageDataUri(relPath: string): Promise<string> {
   const buf = await storage.read(relPath);
   const ext = path.extname(relPath).slice(1) || 'png';
   return `data:image/${ext};base64,${buf.toString('base64')}`;
+}
+
+// 縮小再內嵌：匯出 PDF 只需顯示用解析度；大幅減少 HTML 體積、Chrome 記憶體與渲染時間
+export async function imageDataUriResized(relPath: string, maxPx = 1000): Promise<string> {
+  try {
+    const buf = await storage.read(relPath);
+    const jpg = await sharp(buf).rotate().resize(maxPx, maxPx, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
+    return `data:image/jpeg;base64,${jpg.toString('base64')}`;
+  } catch {
+    return imageDataUri(relPath).catch(() => '');
+  }
 }
 
 export async function artifactsToZip(artifacts: Artifact[]): Promise<Buffer> {
@@ -115,8 +136,8 @@ export async function artifactsToDocx(artifacts: Artifact[], title: string): Pro
   return Packer.toBuffer(doc) as Promise<Buffer>;
 }
 
-/** 作品集 PDF（§5.5 全程作品集）：封面 + 每節一頁 + 末頁三句話 */
-export async function portfolioPdf(studentId: string): Promise<Buffer> {
+/** 作品集 PDF（§5.5 全程作品集）：封面 + 每節一頁 + 末頁三句話。可傳入共用 browser 作批量匯出。 */
+export async function portfolioPdf(studentId: string, browser?: Browser): Promise<Buffer> {
   const student = await prisma.student.findUniqueOrThrow({ where: { id: studentId }, include: { class: true } });
   const artifacts = await prisma.artifact.findMany({
     where: { studentId, status: 'ok', type: 'image' },
@@ -133,7 +154,7 @@ export async function portfolioPdf(studentId: string): Promise<Buffer> {
   let pages = `<div class="page cover"><h1>我的 AI 故事作品集</h1><div class="big">${student.nickname ?? student.username}</div><div class="cls">${student.class.name}</div></div>`;
   for (const [lessonId, list] of byLesson) {
     const a = list[0];
-    const uri = await imageDataUri(a.filePath).catch(() => '');
+    const uri = await imageDataUriResized(a.filePath, 1000);
     pages += `<div class="page"><h2>${lessonId}</h2><img src="${uri}"/><p class="prompt">${a.promptZh ?? ''}</p><p class="meta">${a.createdAt.toLocaleDateString('zh-HK')} ${'❤'.repeat(a.teacherHeart)}</p></div>`;
   }
   if (threeSentences.length) {
@@ -150,5 +171,5 @@ export async function portfolioPdf(studentId: string): Promise<Buffer> {
     img { max-width: 160mm; max-height: 180mm; border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.15); }
     .prompt { font-size: 18px; max-width: 160mm; } .meta { color: #999; }
   </style></head><body>${pages}</body></html>`;
-  return htmlToPdf(html);
+  return htmlToPdf(html, { browser });
 }
